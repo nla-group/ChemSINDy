@@ -1061,9 +1061,9 @@ def chemsindy_recover(
         lambda_grid = make_lambda_grid(
             Q_cand, 
             C_cand, 
-            n_points=30,
-            epsilon_Lambda=1e-12, 
-            epsilon_lambda=2
+            n_points,
+            epsilon_Lambda,
+            epsilon_lambda
         )
 
         if verbose:
