@@ -1,0 +1,264 @@
+def flca_step(G, psi, dt):
+    """
+    Perform one Euler step of the FLCA.
+
+    Parameters
+    ----------
+    G : scipy.sparse.csr_matrix
+        The forward generator on the truncated Fock lattice.
+    psi : ndarray
+        The current probability vector.
+    dt : float
+        The FLCA time step.
+
+    Returns
+    -------
+    ndarray
+        The updated probability vector, psi + dt * G @ psi.
+    """
+    return psi + dt * (G @ psi)
+
+def run_flca(crn, G, states, n0_idx, t_max, dt, N_total):
+    """
+    Run the FLCA and sample 1D marginals, mean, and median over time.
+
+    Parameters
+    ----------
+    crn : CRN
+        The chemical reaction network.
+    G : scipy.sparse.csr_matrix
+        The forward generator on the truncated Fock lattice.
+    states : list of tuple
+        The ordered list of lattice states corresponding to the rows
+        and columns of G.
+    n0_idx : int
+        Index of the initial state in "states".
+    t_max : float
+        Final time of the simulation.
+    dt : float
+        Time step of the FLCA update.
+    N_total : int
+        Maximum total particle number (defines the marginal axis size).
+
+    Returns
+    -------
+    dict with keys:
+        "ca_1d"   : ndarray of shape (M, N_total + 1, n_steps + 1)
+                    The 1D marginal of each species over time.
+        "mean"    : ndarray of shape (n_steps + 1, M)
+                    The mean of each species over time.
+        "median"  : ndarray of shape (n_steps + 1, M)
+                    The median of each species over time.
+    """
+    n_steps = int(t_max / dt)
+    M = crn.M
+    
+    # Initialise the probability vector: all weight on the initial state
+    psi = np.zeros(len(states))
+    psi[n0_idx] = 1.0
+    
+    ca_1d = np.zeros((M, N_total + 1, n_steps + 1))
+    ca_mean = np.zeros((n_steps + 1, M))
+    ca_median = np.zeros((n_steps + 1, M))
+    states_arr = np.array(states)
+    
+    for step in tqdm(range(n_steps + 1), desc="FLCA"):
+        for k in range(M):
+            # 1D marginal of species k: sum psi over all states with n_k = n
+            marginal = np.bincount(states_arr[:, k], weights=psi, minlength=N_total+1)
+            ca_1d[k, :, step] = marginal
+            ca_mean[step, k] = np.sum(np.arange(N_total + 1) * marginal)
+            # Median: first n where the cumulative marginal exceeds 0.5
+            ca_median[step, k] = np.searchsorted(np.cumsum(marginal), 0.5)
+            
+        if step < n_steps:
+            psi = flca_step(G, psi, dt)
+            
+    return {"ca_1d": ca_1d, "mean": ca_mean, "median": ca_median}
+
+def run_flux(crn, G, states, n0_idx, t_max, dt, N_total):
+    """
+    Compute time-dependent in-flux and out-flux attractors on the Fock
+    lattice, projected to 1D marginals per species.
+
+    The adjacency matrix of the CRN on the lattice is A = G - diag(G),
+    so that f_in = A^T @ 1 gives the total propensity arriving at each
+    state and f_out = A @ 1 the total propensity leaving it. At each
+    time t, the flux is weighted by the probability Psi_t and projected
+    onto the 1D marginal of each species:
+
+        F_in[omega, n, t]  = sum_{s: s_omega = n} Psi_t(s) * f_in(s)
+        F_out[omega, n, t] = sum_{s: s_omega = n} Psi_t(s) * f_out(s)
+
+    Each time slice is then normalised to have maximum 1, so the result
+    can be used directly as a colour overlay.
+
+    This function runs its own FLCA loop internally, so it does not
+    require (or store) the full probability history. It is therefore
+    memory-equivalent to run_flca, at the cost of iterating the FLCA
+    update twice if both are requested.
+
+    Parameters
+    ----------
+    crn : CRN
+        The chemical reaction network.
+    G : scipy.sparse.csr_matrix
+        The forward generator on the truncated Fock lattice.
+    states : list of tuple
+        The ordered list of lattice states corresponding to the rows
+        and columns of G.
+    n0_idx : int
+        Index of the initial state in 'states'.
+    t_max : float
+        Final time of the simulation.
+    dt : float
+        Time step of the FLCA update.
+    N_total : int
+        Maximum total particle number.
+
+    Returns
+    -------
+    dict with keys:
+        "F_in"  : ndarray of shape (M, N_total + 1, n_steps + 1)
+                  The time-dependent in-flux, projected per species,
+                  normalised columnwise to max 1.
+        "F_out" : ndarray of shape (M, N_total + 1, n_steps + 1)
+                  The time-dependent out-flux, projected per species,
+                  normalised columnwise to max 1.
+    """
+    from scipy.sparse import diags
+
+    n_steps = int(t_max / dt)
+    M = crn.M
+    states_arr = np.array(states)
+
+    # Adjacency matrix: A = G - diag(G). Its off-diagonal entries are
+    # non-negative transition rates; the diagonal has been removed so
+    # that the only entries are the actual jumps between states.
+    A = G - diags(G.diagonal())
+    A = A.tocsr()
+
+    # Total propensity arriving at and leaving each state. With our
+    # convention (row index = target, column index = source), the
+    # out-flux of state n is the sum over the row n of A, and the
+    # in-flux of state n is the sum over the column n of A.
+    ones = np.ones(len(states))
+    f_in  = A.T @ ones   # f_in[n]  = total propensity arriving at n
+    f_out = A   @ ones   # f_out[n] = total propensity leaving n
+
+    # Initialise the probability vector: all weight on the initial state
+    psi = np.zeros(len(states))
+    psi[n0_idx] = 1.0
+
+    F_in  = np.zeros((M, N_total + 1, n_steps + 1))
+    F_out = np.zeros((M, N_total + 1, n_steps + 1))
+
+    for step in tqdm(range(n_steps + 1), desc="Flux"):
+        # Weight the per-state flux by the current probability
+        weighted_in  = psi * f_in
+        weighted_out = psi * f_out
+
+        # Project onto the 1D marginal of each species
+        for k in range(M):
+            F_in[k, :, step] = np.bincount(
+                states_arr[:, k], weights=weighted_in, minlength=N_total + 1
+            )
+            F_out[k, :, step] = np.bincount(
+                states_arr[:, k], weights=weighted_out, minlength=N_total + 1
+            )
+
+        if step < n_steps:
+            psi = flca_step(G, psi, dt)
+
+    # Normalise each time slice columnwise (max = 1) so that the
+    # heatmaps are visually comparable across time.
+    def norm_cols(arr):
+        col_max = arr.max(axis=1, keepdims=True)
+        col_max[col_max == 0] = 1.0
+        return arr / col_max
+
+    F_in  = norm_cols(F_in)
+    F_out = norm_cols(F_out)
+
+    return {"F_in": F_in, "F_out": F_out}
+
+def sim_crn(crn, n0, t_max, n_ssa=200, rng_seed=42, N_max=None,
+            methods=["FLCA", "Flux", "SSA", "MF", "Moments"], dt_override=None, moment=2):
+    """
+    Run a unified simulation of a CRN and collect the results for plotting.
+
+    Parameters
+    ----------
+    crn : CRN
+        The chemical reaction network instance.
+    n0 : array_like of int, shape (M,)
+        Initial particle counts.
+    t_max : float
+        Final time of the simulation.
+    n_ssa : int
+        Number of SSA trajectories to generate.
+    rng_seed : int
+        Seed for the SSA random number generator.
+    N_max : int or None
+        Maximum total particle number for the truncated lattice. If
+        None, defaults to sum(n0).
+    methods : list of str
+        Which methods to run, from ["FLCA", "Flux", "SSA", "MF", "Moments"].
+    dt_override : float or None
+        Force a specific dt for the FLCA update. Useful for stiff
+        systems where the automatic dt is too small.
+    moment : int
+        Order of the moment expansion for the "Moments" method. The
+        closure is chosen automatically based on the order:
+        moment == 1 -> mean-field; moment >= 2 -> cumulant.
+
+    Returns
+    -------
+    dict
+        A data dict with the parameters of the run ("crn", "n0",
+        "t_max", "N_total", "n_ssa", "dt", "t_grid") and one entry per
+        requested method: "mf_res", "ca_res", "ssa_res", "mom_res".
+
+    Notes
+    -----
+    "Flux" runs an independent FLCA loop internally to compute the
+    time-dependent flux attractors. If both "FLCA" and "Flux" are
+    requested, the FLCA loop is executed twice.
+    """
+    N_total = sum(n0) if N_max is None else N_max
+    
+    # Build the forward generator and its transpose on the truncated
+    # lattice, and locate the initial state
+    G, states, index = crn.build_G(N_total)
+    G_t = G.T.tocsr()
+    n0_idx = index[tuple(n0)]
+    
+    # Automatic FLCA time step: 99% of the inverse of the largest rate,
+    # so the explicit Euler update remains stable
+    max_rate = -np.min(G.diagonal())
+    dt = dt_override if dt_override else 0.99 / max_rate
+    n_steps = int(t_max / dt)
+    t_grid = np.linspace(0, t_max, n_steps + 1)
+    print(f"Using dt = {dt:.4f} ({n_steps} steps) based on max rate = {max_rate:.2f}")
+    
+    data = {"crn":     crn,
+            "n0":      n0,
+            "t_max":   t_max,
+            "N_total": N_total,
+            "n_ssa":   n_ssa,
+            "dt":      dt,
+            "t_grid":  t_grid,}
+    
+    if "MF" in methods:
+        data["mf_res"] = run_mf(crn, n0, t_max, t_grid, N_total)
+    if "FLCA" in methods:
+        data["ca_res"] = run_flca(crn, G, states, n0_idx, t_max, dt, N_total)
+    if "Flux" in methods:
+        data["flux_res"] = run_flux(crn, G, states, n0_idx, t_max, dt, N_total)
+    if "SSA" in methods:
+        data["ssa_res"] = run_ssa(crn, G_t, states, index, n0_idx,
+                                  t_max, n_ssa, rng_seed, t_grid)
+    if "Moments" in methods:
+        data["mom_res"] = run_moments(crn, n0, t_max, t_grid, moment=moment)
+        
+    return data

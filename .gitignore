@@ -1,0 +1,7 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+site/
+.ipynb_checkpoints/
+.cache/mkdocs-jupyter
