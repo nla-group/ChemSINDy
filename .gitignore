@@ -5,3 +5,6 @@ __pycache__/
 site/
 .ipynb_checkpoints/
 .cache/mkdocs-jupyter
+.M1_chemSINDy_tutorial/
+.M20_chemSINDy_tutorial/
+.VdV_chemSINDy_tutorial/
